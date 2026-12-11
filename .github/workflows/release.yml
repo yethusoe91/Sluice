@@ -1,0 +1,344 @@
+name: Release
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Version tag in yethusoe91/Sluice, e.g. v0.2.32
+        required: true
+      publish:
+        description: Publish the release (off builds and smoke-tests only)
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  SOURCE_REPO: yethusoe91/Sluice
+
+jobs:
+  meta:
+    name: Version and notes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ inputs.tag }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+
+      - name: Read the version and release notes
+        id: meta
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          v=$(node -p "require('./package.json').version")
+          for f in src-tauri/tauri.conf.json; do
+            got=$(node -p "require('./$f').version")
+            [ "$got" = "$v" ] || { echo "::error::$f has version $got, package.json has $v. Run npm run version:set -- $v"; exit 1; }
+          done
+          got=$(sed -n 's/^version = "\(.*\)"/\1/p' src-tauri/Cargo.toml | head -1)
+          [ "$got" = "$v" ] || { echo "::error::Cargo.toml has version $got, package.json has $v"; exit 1; }
+          [ "${TAG#v}" = "$v" ] || { echo "::error::tag is $TAG, files say $v. Run npm run version:set -- ${TAG#v}"; exit 1; }
+          git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
+          [ "$(git cat-file -t "refs/tags/$TAG" 2>/dev/null)" = tag ] || { echo "::error::$TAG is not an annotated tag in $SOURCE_REPO"; exit 1; }
+          git tag -l --format='%(contents)' "$TAG" | sed '/^-----BEGIN/,$d' > notes.md
+          [ -s notes.md ] || echo "Sluice $v" > notes.md
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: notes
+          path: notes.md
+          retention-days: 1
+  build-macos:
+    name: Build macOS ${{ matrix.arch }}
+    needs: meta
+    runs-on: macos-15
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        arch: [aarch64, x86_64]
+    env:
+      CARGO_TERM_COLOR: always
+      V: ${{ needs.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ inputs.tag }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add ${{ matrix.arch }}-apple-darwin
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: src-tauri
+          key: release-${{ matrix.arch }}
+
+      - run: npm ci
+
+      - name: Build the app
+        env:
+          CARGO_PROFILE_RELEASE_LTO: thin
+        run: npx tauri build --target ${{ matrix.arch }}-apple-darwin --bundles app
+
+      - name: Collect the unsigned app
+        run: |
+          mkdir out
+          COPYFILE_DISABLE=1 tar -czf "out/Sluice_${V}_${{ matrix.arch }}.app.tar.gz" \
+            -C "src-tauri/target/${{ matrix.arch }}-apple-darwin/release/bundle/macos" Sluice.app
+          ls -l out
+
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: unsigned-macos-${{ matrix.arch }}
+          path: out/
+          retention-days: 1
+  sign-macos:
+    name: Sign macOS
+    needs: [meta, build-macos]
+    runs-on: macos-15
+    timeout-minutes: 15
+    env:
+      V: ${{ needs.meta.outputs.version }}
+      HAS_CERT: ${{ secrets.APPLE_CERTIFICATE != '' }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ inputs.tag }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+          sparse-checkout: scripts
+
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          pattern: unsigned-macos-*
+          merge-multiple: true
+          path: in
+
+      - name: Import the Developer ID certificate into a temporary keychain
+        if: env.HAS_CERT == 'true'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          kc="$RUNNER_TEMP/sign.keychain-db"
+          kp=$(openssl rand -hex 24)
+          security create-keychain -p "$kp" "$kc"
+          security set-keychain-settings -lut 900 "$kc"
+          security unlock-keychain -p "$kp" "$kc"
+          printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$kc" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/cert.p12"
+          curl -fsSL https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer -o "$RUNNER_TEMP/g2.cer"
+          security import "$RUNNER_TEMP/g2.cer" -k "$kc" || true
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$kp" "$kc" > /dev/null
+          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+          echo "SIGN_KEYCHAIN=$kc" >> "$GITHUB_ENV"
+          id=$(security find-identity -v -p codesigning "$kc" | awk '/"Developer ID Application: /{print $2; exit}')
+          if [ -z "$id" ]; then
+            echo "::error::no valid Developer ID Application identity: $(security find-identity -p codesigning "$kc" | grep -c ')') imported, $(security find-identity -v -p codesigning "$kc" | grep -c ')') valid"
+            exit 1
+          fi
+          echo "SIGN_ID=$id" >> "$GITHUB_ENV"
+      - name: Join, sign, notarize, and make the .dmg and the update archive
+        env:
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          if [ -n "$APPLE_API_KEY" ] && [ -n "${SIGN_ID:-}" ]; then
+            export NOTARY_KEY="$RUNNER_TEMP/notary.p8" NOTARY_KEY_ID="$APPLE_API_KEY_ID" NOTARY_ISSUER="$APPLE_API_ISSUER"
+            trap 'rm -f "$NOTARY_KEY"' EXIT
+            printf '%s\n' "$APPLE_API_KEY" > "$NOTARY_KEY"
+          fi
+          scripts/mac-universal.sh "$V" in out
+
+      - name: Remove the temporary keychain
+        if: always() && env.SIGN_KEYCHAIN != ''
+        run: security delete-keychain "$SIGN_KEYCHAIN"
+
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: signed-macos
+          path: out/
+          retention-days: 1
+  build-linux:
+    name: Build Linux
+    needs: meta
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+      V: ${{ needs.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ inputs.tag }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+
+      - name: Install system packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libayatana-appindicator3-dev \
+            libssl-dev libdbus-1-dev libxdo-dev patchelf file
+
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: src-tauri
+          key: release-linux
+
+      - run: npm ci
+
+      - name: Build AppImage and .deb
+        env:
+          CARGO_PROFILE_RELEASE_LTO: thin
+        run: npx tauri build --bundles appimage,deb
+
+      - name: Collect the unsigned files
+        run: |
+          b=src-tauri/target/release/bundle
+          mkdir out
+          cp "$b"/appimage/*.AppImage "out/Sluice_${V}_amd64.AppImage"
+          cp "$b"/deb/*.deb "out/Sluice_${V}_amd64.deb"
+          ls -l out
+
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: unsigned-linux
+          path: out/
+          retention-days: 1
+  smoke-linux:
+    name: Smoke test Linux
+    needs: [meta, build-linux]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      V: ${{ needs.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ inputs.tag }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+          sparse-checkout: scripts
+
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: unsigned-linux
+          path: out
+
+      - name: Install the .deb and the test tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb xdotool imagemagick x11-utils dbus-x11 gnome-keyring libfuse2t64
+          sudo apt-get install -y -qq "./out/Sluice_${V}_amd64.deb"
+          dpkg -L sluice | grep -E '^/usr/(bin|share/applications)/'
+
+      - name: Start the .deb install
+        run: scripts/linux-smoke.sh smoke/deb "$(dpkg -L sluice | grep -m1 '^/usr/bin/')"
+
+      - name: Start the AppImage
+        run: |
+          chmod +x "out/Sluice_${V}_amd64.AppImage"
+          scripts/linux-smoke.sh smoke/appimage "out/Sluice_${V}_amd64.AppImage"
+
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        if: always()
+        with:
+          name: linux-smoke
+          path: smoke/
+          retention-days: 14
+  publish:
+    name: Sign and publish
+    if: inputs.publish && github.repository == 'yethusoe91/Sluice-releases'
+    needs: [meta, sign-macos, build-linux, smoke-linux]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    timeout-minutes: 15
+    env:
+      V: ${{ needs.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ inputs.tag }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 22
+
+      - name: Install the locked Tauri CLI without running package scripts
+        run: npm ci --ignore-scripts
+
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          pattern: "{signed-macos,unsigned-linux,notes}"
+          path: dl
+
+      - name: Gather the files
+        run: |
+          mkdir out
+          mv dl/signed-macos/* dl/unsigned-linux/* out/
+          mv dl/notes/notes.md notes.md
+          ls -l out
+      - name: Sign the update files
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          for f in "Sluice_${V}_universal.app.tar.gz" "Sluice_${V}_amd64.AppImage" "Sluice_${V}_amd64.deb"; do
+            npx tauri signer sign "out/$f"
+            node scripts/verify-update-sig.mjs src-tauri/tauri.conf.json "out/$f" "out/$f.sig"
+          done
+      - name: Write latest.json
+        run: |
+          node -e '
+            const fs = require("fs");
+            const [v, repo] = process.argv.slice(1);
+            const file = (f) => ({ signature: fs.readFileSync(`out/${f}.sig`, "utf8").trim(), url: `https://github.com/${repo}/releases/download/v${v}/${f}` });
+            const mac = file(`Sluice_${v}_universal.app.tar.gz`);
+            const appimage = file(`Sluice_${v}_amd64.AppImage`);
+            const deb = file(`Sluice_${v}_amd64.deb`);
+            const notes = fs.readFileSync("notes.md", "utf8").trim();
+            const platforms = { "darwin-aarch64": mac, "darwin-x86_64": mac, "linux-x86_64": appimage, "linux-x86_64-appimage": appimage, "linux-x86_64-deb": deb };
+            fs.writeFileSync("out/latest.json", JSON.stringify({ version: v, notes, pub_date: new Date().toISOString(), platforms }, null, 2));
+          ' "$V" "$GITHUB_REPOSITORY"
+          ls -l out
+
+      - name: Publish to the releases repo
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "v${V}" out/* --repo "$GITHUB_REPOSITORY" --title "Sluice ${V}" --notes-file notes.md
