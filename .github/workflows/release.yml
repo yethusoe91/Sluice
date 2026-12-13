@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Version tag in yethusoe91/Sluice, e.g. v0.2.32
+        description: Version tag in yethusoe91/Sluice-sourcecode, e.g. v0.2.32
         required: true
       publish:
         description: Publish the release (off builds and smoke-tests only)
@@ -18,7 +18,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  SOURCE_REPO: yethusoe91/Sluice
+  SOURCE_REPO: yethusoe91/Sluice-sourcecode
 
 jobs:
   meta:
@@ -280,7 +280,7 @@ jobs:
           retention-days: 14
   publish:
     name: Sign and publish
-    if: inputs.publish && github.repository == 'yethusoe91/Sluice-releases'
+    if: inputs.publish && github.repository == 'yethusoe91/Sluice'
     needs: [meta, sign-macos, build-linux, smoke-linux]
     runs-on: ubuntu-24.04
     permissions:

@@ -4,9 +4,9 @@
 A fast desktop database client that knows which server is production.</p>
 
 <p align="center">
-  <a href="https://github.com/yethusoe91/Sluice-releases/releases/latest"><b>Download for macOS and Linux</b></a>
+  <a href="https://github.com/yethusoe91/Sluice/releases/latest"><b>Download for macOS and Linux</b></a>
   ·
-  <a href="https://github.com/yethusoe91/Sluice-releases/releases">Release notes</a>
+  <a href="https://github.com/yethusoe91/Sluice/releases">Release notes</a>
 </p>
 
 <p align="center"><img src="docs/screenshot.png" alt="Sluice on a production connection marked PROD and read-only, filtering 240,000 invoices by status with row counts per value" width="900"></p>
@@ -45,13 +45,13 @@ Every connection is tagged **local**, **staging** or **production**, and product
 
 ### macOS
 
-Download the `.dmg` from the [latest release](https://github.com/yethusoe91/Sluice-releases/releases/latest), drag **Sluice** into Applications and open it. The app is signed and notarized by Apple, so it opens without warnings.
+Download the `.dmg` from the [latest release](https://github.com/yethusoe91/Sluice/releases/latest), drag **Sluice** into Applications and open it. The app is signed and notarized by Apple, so it opens without warnings.
 
 One universal app for Apple Silicon and Intel Macs.
 
 ### Linux (beta)
 
-For x86_64, Ubuntu 22.04 or newer (other distributions with the same libraries should work too). From the [latest release](https://github.com/yethusoe91/Sluice-releases/releases/latest), pick one:
+For x86_64, Ubuntu 22.04 or newer (other distributions with the same libraries should work too). From the [latest release](https://github.com/yethusoe91/Sluice/releases/latest), pick one:
 
 - **.deb** (Ubuntu, Debian): `sudo apt install ./Sluice_<version>_amd64.deb`, then open Sluice from your applications.
 - **AppImage** (any distribution): `chmod +x Sluice_<version>_amd64.AppImage`, then run it. Ubuntu 24.04 needs `sudo apt install libfuse2t64` for AppImages.
