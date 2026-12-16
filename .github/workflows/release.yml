@@ -115,7 +115,7 @@ jobs:
     name: Sign macOS
     needs: [meta, build-macos]
     runs-on: macos-15
-    timeout-minutes: 15
+    timeout-minutes: 60
     env:
       V: ${{ needs.meta.outputs.version }}
       HAS_CERT: ${{ secrets.APPLE_CERTIFICATE != '' }}
